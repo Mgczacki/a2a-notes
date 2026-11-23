@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.0
+
+- Find Slack's native functions by name instead of pinned module hashes. Slack 4.49 renamed every pinned module.
+- Require exactly one store function, one request queue, and one `apiCall` thunk. Otherwise make no call.
+- Pass the workspace store to the request queue, as Slack 4.49 requires.
+
 ## 0.14.0
 
 - Listen to Slack sockets that opened before A2A Notes started. Slack needs no restart after A2A Notes restarts.

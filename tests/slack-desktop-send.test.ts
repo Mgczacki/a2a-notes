@@ -37,22 +37,23 @@ function nativeFixture(mode = 'success') {
   }};
   const original = queue.q;
   const api = Object.assign((request: any) => request,{meta:{name:'apiCall'}});
-  const store = {dispatch(request: any) {
+  const store = {getState: () => ({}), dispatch(request: any) {
     const promise = queue.q({method:request.method,args:{...request.args,token:'private'},_maxAttempts:3,_numberOfAttempts:0,
       _xhr:{getResponseHeader:(name:string)=>name==='Retry-After'?'600':name==='x-slack-req-id'?'request-id':null}});
     promise.finally(()=>{restored = queue.q === original;}).catch(()=>{});return promise;
   }};
-  const factories: Record<string, Function> = {IlU1:function apiFactory(){},'/+Um':function storeFactory(){},kPEx:function queueFactory(){}};
-  const modules: Record<string, any> = {IlU1:{apiCall:api},'/+Um':{oK:()=>store},kPEx:{PS:()=>queue}};
-  const req = Object.assign((id:string)=>modules[id],{m:factories});
-  const pins = Object.fromEntries(Object.entries(factories).map(([key,value])=>[key,createHash('sha256').update(String(value)).digest('hex')]));
+  // The same layout as Slack 4.49: renamed modules and exports, with readable function names.
+  const getStoreInstanceByTeamId = function getStoreInstanceByTeamId(team: string) { return team === 'TEXAMPLE' ? store : undefined; };
+  const getOrCreateInstance = function getOrCreateInstance(team: string, {getState}: {getState: () => unknown}) { const maxActiveRequests = 4; return team && typeof getState === 'function' && maxActiveRequests ? queue : undefined; };
+  const modules: Record<string, any> = {'0hZc':{exports:{H:api}},'W+Gl':{exports:{oK:getStoreInstanceByTeamId}},BcxX:{exports:{Tl:getOrCreateInstance,Ay:function apiMiddleware(){}}}};
+  const req = Object.assign((id:string)=>modules[id]?.exports,{c:modules});
   const context = {crypto:webcrypto,TextEncoder,setTimeout,clearTimeout,AbortController,AbortSignal,URL,atob,btoa,
     fetch:async()=>({ok:true,status:200}),
     desktopDelegates:{TEXAMPLE:{getCurrentUserId:()=>MARIO}},rspackChunkGantryV2:{},[Symbol.for('a2anotes.desktop.runtime')]:req};
   // The inspected runtime already has this array after boot.
   context.rspackChunkGantryV2 = [];
-  const functions = nativeFunctions(pins);
-  return {calls,context,factories,functions,restored:()=>restored, invoke:(payload:DesktopPost|DesktopReaction|DesktopFile,fn=functions.post)=>runInNewContext(`(${fn})(input)`,{...context,input:payload})};
+  const functions = nativeFunctions();
+  return {calls,context,modules,functions,restored:()=>restored, invoke:(payload:DesktopPost|DesktopReaction|DesktopFile,fn=functions.post)=>runInNewContext(`(${fn})(input)`,{...context,input:payload})};
 }
 
 test('native file ticket and completion use one SDK attempt with exact note data',async()=>{
@@ -89,7 +90,7 @@ test('native file errors return Retry-After and classify Slack errors without ex
     if(mode==='429'){assert.equal(result.status,429);assert.equal(result.retryAfter,600);assert.equal(result.requestId,'request-id');}
     assert.ok(!JSON.stringify(result).includes('private'));
   }
-  const changed=nativeFixture();changed.factories.IlU1=function changedFactory(){};
+  const changed=nativeFixture();delete changed.modules['0hZc'];
   const result=await changed.invoke(ticket as DesktopFile,changed.functions.file);
   assert.equal(result.error,'native_interface_changed');assert.equal(result.definite,true);assert.equal(changed.calls.length,0);
 });
@@ -135,7 +136,7 @@ test('native receipt rejects another account, changed SDK code, and invalid refe
     const f=nativeFixture();const result=await f.invoke({...reaction(),...fields},f.functions.react);
     assert.equal(result.definite,true);assert.equal(f.calls.length,0);
   }
-  const f=nativeFixture();f.factories.IlU1=function changedFactory(){};
+  const f=nativeFixture();delete f.modules['0hZc'];
   assert.equal((await f.invoke(reaction(),f.functions.react)).definite,true);assert.equal(f.calls.length,0);
 });
 
@@ -163,8 +164,12 @@ test('native invalid credentials stop and a lost response remains uncertain', as
 });
 test('another account and changed native module code cannot send', async () => {
   const f=nativeFixture();await f.invoke({...input(),owner:ALEX});assert.equal(f.calls.length,0);
-  f.factories.IlU1=function changedFactory(){};const result=await f.invoke(input());assert.equal(result.definite,true);assert.equal(f.calls.length,0);
-  const real=await nativeFixture().invoke(input(),NATIVE_FUNCTIONS.post);assert.equal(real.definite,true);
+  delete f.modules['0hZc'];const result=await f.invoke(input());assert.equal(result.definite,true);assert.equal(f.calls.length,0);
+  // Two candidate store functions, or a queue without its known source, also stop the lookup before any call.
+  const twice=nativeFixture();twice.modules.copy={exports:{x:function getStoreInstanceByTeamId(){return undefined;}}};
+  assert.equal((await twice.invoke(input())).error,'native_interface_changed');assert.equal(twice.calls.length,0);
+  const queue=nativeFixture();queue.modules.BcxX.exports.Tl=function getOrCreateInstance(){return undefined;};
+  assert.equal((await queue.invoke(input())).error,'native_interface_changed');assert.equal(queue.calls.length,0);
 });
 test('saved native attempts prevent another post after restart and reject changed content', () => {
   const dir=mkdtempSync(join(tmpdir(),'desktop-send-record-')), p=input();const first=new DesktopDeliveries(dir);

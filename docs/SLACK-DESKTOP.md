@@ -99,7 +99,11 @@ Add `--send` to `a2a-notes desktop enable --url http://127.0.0.1:19322` to selec
 Restart A2A Notes after changing this setting.
 Check `desktop.canSend` in `a2a-notes status`.
 The account check reads only the workspace and member IDs from the app page.
-The connector checks the inspected native module hashes before calling Slack's `apiCall`.
+Slack renames its internal modules in each release, so the connector does not pin module hashes.
+It finds Slack's functions by name: `getStoreInstanceByTeamId`, `getOrCreateInstance` with its request limit, and the thunk named `apiCall`.
+It requires exactly one of each. Otherwise it reports `native_interface_changed` and makes no call.
+Before each call it checks the signed-in account, the workspace store, and the request queue.
+Each queued request must be the expected method with the expected arguments and no earlier attempt.
 Slack handles its credentials inside the app.
 A2A Notes records the attempt before dispatch and the receipt before marking the note sent.
 The native request gets one SDK attempt.

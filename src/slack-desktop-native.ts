@@ -1,16 +1,3 @@
-// These hashes identify the inspected Slack module factories. Unknown code cannot send through this adapter.
-export const NATIVE_PINS = {
-  IlU1: '2c14a39829a9e06c06d131679684961e5910ca47707b1bfe0165c8a2ff8fb00b',
-  CBtA: 'abe6bfdf60e35167cc8956a57d79ef78ebe427f5b8589a0d0b30ecaf44d40e22',
-  DW51: 'd3ade86f4be3e269455e8c546d73723fef6403d75911ab027227bf41c339df07',
-  kPEx: '7f9aa621807970cfa1a5e4b23757ae7eaa7d8cbd8a55924634ada7272588d406',
-  GGwr: '906ea288c0722bfefd73cae46da19c760e65948a480c37cfe605f86d8b825670',
-  '/+Um': '3ce10bb81300a5ac3df56755cd218e1cede97d5006d35ede1d16c38ea9d24326',
-  SIiq: '1d5f9985f5b5355f2cb2fd9faddb164bc3850f1540f14916c1f76da687e5a300',
-  thj9: '88dabb73e2ced09583bd9b918a346377f6ebae51eeb15886e6ba5cdaa4d7eec3',
-  njQ9: '053e44991ee7783db8998bb0c0c79f04363c3b8e3fd5fb2e12e330c43f3a96cc',
-  '4zAA': 'f492dad68d93ea4fe9293cdd3cdaa68cb3902588de14d2abb76801e1cd38fce6',
-};
 export interface DesktopPost {
   team: string; owner: string; to: string; channel: string; messageId: string; text: string; blocks: string; threadTs?: string;
   // A delivery notice has plain text and uses its operation ID as messageId.
@@ -27,28 +14,46 @@ export interface DesktopFile {
 }
 export interface NativeResult { data?: any; ok?: boolean; ready?: boolean; channel?: string; ts?: string; error?: string; definite?: boolean; status?: number; retryAfter?: number; requestId?: string }
 
+// Slack renames its modules and short export names in each release, so module hashes break on every update.
+// The lookup finds Slack's own functions by their readable names and requires exactly one of each:
+// getStoreInstanceByTeamId, getOrCreateInstance (the request queue), and the thunk whose meta.name is apiCall.
+// Each call still checks the account, the store, the queue, and every queued request before it changes anything.
 // Arguments travel as CDP values. They never become executable source code.
-export function nativeFunctions(pins: Record<string, string> = NATIVE_PINS) {
+export function nativeFunctions() {
   const lookup = `
-    const key = Symbol.for('a2anotes.desktop.runtime');
+    const key = Symbol.for('a2anotes.desktop.runtime'), cached = Symbol.for('a2anotes.desktop.native.v2');
     const chunks = globalThis.rspackChunkGantryV2;
     if (!Array.isArray(chunks)) throw new Error('native_interface_changed');
     if (!globalThis[key]) chunks.push([['a2anotes-desktop-bridge-v1'], {}, r => { globalThis[key] = r; }]);
     const req = globalThis[key];
-    if (typeof req !== 'function' || !req.m) throw new Error('native_interface_changed');
-    const pins = ${JSON.stringify(pins)};
-    for (const [id, expected] of Object.entries(pins)) {
-      if (typeof req.m[id] !== 'function') throw new Error('native_interface_changed');
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(req.m[id])));
-      const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
-      if (hash !== expected) throw new Error('native_interface_changed');
+    if (typeof req !== 'function' || !req.c || typeof req.c !== 'object') throw new Error('native_interface_changed');
+    let parts = globalThis[cached];
+    if (!parts) {
+      const stores = new Set(), queues = new Set(), apis = new Set();
+      for (const mod of Object.values(req.c)) {
+        const exported = mod?.exports;
+        if (!exported || typeof exported !== 'object') continue;
+        let names; try { names = Object.keys(exported); } catch { continue; }
+        for (const name of names) {
+          let value; try { value = exported[name]; } catch { continue; }
+          if (typeof value !== 'function') continue;
+          if (value.name === 'getStoreInstanceByTeamId') stores.add(value);
+          else if (value.name === 'getOrCreateInstance' && Function.prototype.toString.call(value).includes('maxActiveRequests')) queues.add(value);
+          else if (value.meta?.name === 'apiCall') apis.add(value);
+        }
+      }
+      if (stores.size !== 1 || queues.size !== 1 || apis.size !== 1) throw new Error('native_interface_changed');
+      parts = {store: [...stores][0], queue: [...queues][0], api: [...apis][0]};
+      globalThis[cached] = parts;
     }
     const delegate = globalThis.desktopDelegates?.[input.team];
     if (typeof delegate?.getCurrentUserId !== 'function' || delegate.getCurrentUserId() !== input.owner)
       throw new Error('native_account_mismatch');
-    const store = req('/+Um').oK(input.team), queue = req('kPEx').PS(input.team), api = req('IlU1').apiCall;
-    if (typeof store?.dispatch !== 'function' || typeof queue?.q !== 'function' || api?.meta?.name !== 'apiCall')
+    const store = parts.store(input.team), queue = store && parts.queue(input.team, store), api = parts.api;
+    if (typeof store?.dispatch !== 'function' || typeof store.getState !== 'function' || typeof queue?.q !== 'function' || api?.meta?.name !== 'apiCall') {
+      delete globalThis[cached];
       throw new Error('native_interface_changed');
+    }
   `;
   const capability = `async function(input) { try { ${lookup} return {ready:true}; } catch { return {ready:false}; } }`;
   const post = `async function(input) {
