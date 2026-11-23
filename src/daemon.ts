@@ -35,6 +35,7 @@ export function readConfig(dir: string): Config {
   desktopURL(config.desktop?.url || config.slack.desktopUrl || 'http://127.0.0.1:19322');
   if (config.desktop) desktopURL(config.desktop.url);
   if (config.desktop?.send !== undefined && typeof config.desktop.send !== 'boolean') throw new Error('desktop.send must be a boolean.');
+  if (config.desktop?.autoRestart !== undefined && typeof config.desktop.autoRestart !== 'boolean') throw new Error('desktop.autoRestart must be a boolean.');
   return config;
 }
 
@@ -82,7 +83,7 @@ export async function startService(dir: string, overrides: Partial<Config> = {},
       stagingDir: config.stagingDir, scanIntervalMs: (config.scanIntervalSeconds ?? 60) * 1000 });
     if (slack instanceof SlackTransport) {
       const owner = service;
-      desktop = new SlackDesktopHook({ config: {url: config.desktop?.url || config.slack.desktopUrl || 'http://127.0.0.1:19322', ...(config.desktop?.send ? {send:true} : {})}, dir,
+      desktop = new SlackDesktopHook({ config: {url: config.desktop?.url || config.slack.desktopUrl || 'http://127.0.0.1:19322', ...(config.desktop?.send ? {send:true} : {}), ...(config.desktop?.autoRestart ? {autoRestart:true} : {})}, dir,
         identity: () => slack.identity(), verifyChannel: channel => slack.verifyDesktopChannel(channel),
         receive: event => owner.receive(event), connection: active => owner.setDesktopListening(active) });
       service.desktopStatus = () => desktop!.status();

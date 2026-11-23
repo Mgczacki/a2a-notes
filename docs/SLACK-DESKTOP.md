@@ -39,6 +39,11 @@ Slack needs no restart after A2A Notes restarts.
 Slack must start with its debugging port. A Slack update, a reboot, or a manual restart starts it without the port.
 Use `a2a-notes desktop restart-slack`, the review page button, or the person-only MCP tool `a2anotes_restart_slack` to restart it with the port.
 This restart supports macOS only. Slack keeps unsent drafts.
+
+Add `--auto-restart` to `a2a-notes desktop enable` to restart Slack automatically.
+The service then checks every 15 seconds while Slack is unreachable.
+It restarts Slack only when the Slack app started less than two minutes ago without its port.
+It makes at most three automatic restarts in one hour. After that, the status asks for a manual restart.
 Each pending event enters `desktop-events.json` before intake.
 The adapter checks the direct message conversation with `conversations.info`.
 Ordinary text supplies no instruction or approval.

@@ -11,11 +11,12 @@ import { DesktopDeliveries } from './slack-desktop-delivery.ts';
 import { NATIVE_FUNCTIONS, type DesktopPost, type DesktopReaction, type DesktopRead, type DesktopFile, type NativeResult } from './slack-desktop-native.ts';
 import { decode } from './protocol.ts';
 
-export interface DesktopConfig { url: string; send?: boolean }
+// autoRestart: restart a freshly started Slack that has no debugging port. The person opts in.
+export interface DesktopConfig { url: string; send?: boolean; autoRestart?: boolean }
 export interface DesktopStatus {
   enabled: boolean; connected: boolean; accountVerified: boolean; listening: boolean; lastEventAt?: string;
   pending: number; error?: string;
-  sendEnabled?: boolean; canSend?: boolean; canRead?: boolean;
+  sendEnabled?: boolean; canSend?: boolean; canRead?: boolean; autoRestart?: boolean; lastAutoRestartAt?: string;
 }
 export class DesktopUnavailableError extends TransportError {
   constructor() { super('Slack Desktop sending is unavailable before posting.', true); }
@@ -109,6 +110,29 @@ export async function restartSlackDesktop(endpoint: URL, options: {timeoutMs?: n
   }
 }
 
+// Finds a Slack Desktop process that started without its debugging port within the last two minutes.
+// Returns false when no such process exists, Slack already has its port, or the platform is not macOS.
+export async function freshSlackWithoutPort(endpoint: URL, maxAgeSeconds = 120): Promise<boolean> {
+  if (process.platform !== 'darwin') return false;
+  const run = promisify(execFile);
+  let pids: string[];
+  try { pids = (await run('/usr/bin/pgrep', ['-x', 'Slack'], {timeout: 3000})).stdout.trim().split(/\s+/).filter(p => /^\d+$/.test(p)); }
+  catch { return false; }
+  if (!pids.length) return false;
+  try { await verifySlackDesktopEndpoint(endpoint); return false; } catch {}
+  const ages = await Promise.all(pids.map(async pid => {
+    try { return parseElapsed((await run('/bin/ps', ['-p', pid, '-o', 'etime='], {timeout: 3000})).stdout.trim()); } catch { return Infinity; }
+  }));
+  // The oldest Slack process is the main app. Helper processes start later.
+  return Math.max(...ages) <= maxAgeSeconds;
+}
+// Reads ps etime: [[dd-]hh:]mm:ss.
+export function parseElapsed(value: string): number {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(value);
+  if (!m) return Infinity;
+  return ((Number(m[1] || 0) * 24 + Number(m[2] || 0)) * 60 + Number(m[3])) * 60 + Number(m[4]);
+}
+
 export const FRAME_BINDING = 'a2anotesDesktopFrame';
 // Adds one message listener to each open Slack socket in the renderer. It forwards only frames that can hold A2A Notes input.
 // Page code can call the binding too, so the hook reads each forwarded message back from Slack records before intake.
@@ -182,6 +206,8 @@ export class SlackDesktopHook {
     fetcher?: typeof fetch;
     uploadFetcher?: typeof fetch;
     verifyEndpoint?: (endpoint: URL) => Promise<void>;
+    freshSlack?: (endpoint: URL) => Promise<boolean>;
+    restartSlack?: (endpoint: URL) => Promise<void>;
   }) {
     this.endpoint = desktopURL(options.config.url);
     this.deliveries = new DesktopDeliveries(options.dir);
@@ -198,6 +224,7 @@ export class SlackDesktopHook {
     if (!this.fileLimits || Array.isArray(this.fileLimits) || Object.entries(this.fileLimits).some(([key, at]) => !/^T[A-Z0-9]+:(ticket|complete|attach)$/.test(key) || !Number.isFinite(at) || at < 0))
       throw new Error('The saved file rate limits could not be checked.');
     this.statusValue.sendEnabled = options.config.send === true;
+    this.statusValue.autoRestart = options.config.autoRestart === true;
     this.file = join(options.dir, 'desktop-events.json');
     const saved = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : [];
     if (!Array.isArray(saved) || saved.length > 1000 || saved.some(x => !desktopEvent(x.event) || !/^T[A-Z0-9]+$/.test(x.team) || !/^[UW][A-Z0-9]+$/.test(x.owner) || !Number.isFinite(x.nextAt) || x.nextAt < 0 || !Number.isInteger(x.attempts) || x.attempts < 0 || x.source !== undefined && x.source !== 'listener'))
@@ -428,8 +455,26 @@ export class SlackDesktopHook {
       for (const [id, socket] of this.sockets) if (!active.has(id)) socket.close();
       for (const target of targets) if (!this.stopped && !this.sockets.has(target.id)) await this.attach(target, match[1], match[2]);
       if (!targets.length) this.statusValue.error = 'Open the connected workspace in Slack Desktop.';
-    } catch { this.statusValue.error = 'Slack Desktop debugging is not reachable. App message recovery remains available.'; }
+    } catch {
+      this.statusValue.error = 'Slack Desktop debugging is not reachable. App message recovery remains available.';
+      await this.autoRestart();
+    }
     finally { this.connecting = false; this.state(); }
+  }
+  // At most three automatic restarts in one hour, and one check every 15 seconds.
+  private autoRestarts: number[] = [];
+  private autoChecked = 0;
+  private async autoRestart() {
+    if (!this.options.config.autoRestart || this.stopped || Date.now() - this.autoChecked < 15_000) return;
+    this.autoChecked = Date.now();
+    this.autoRestarts = this.autoRestarts.filter(at => Date.now() - at < 3_600_000);
+    if (this.autoRestarts.length >= 3) { this.statusValue.error = 'Slack Desktop restarted 3 times in one hour without its debugging port. Restart it from Taskboard.'; return; }
+    try {
+      if (!await (this.options.freshSlack || freshSlackWithoutPort)(this.endpoint)) return;
+      this.autoRestarts.push(Date.now());
+      this.statusValue.lastAutoRestartAt = new Date().toISOString();
+      await (this.options.restartSlack || restartSlackDesktop)(this.endpoint);
+    } catch { this.statusValue.error = 'Slack Desktop could not restart with its debugging port. Restart it from Taskboard.'; }
   }
   private async attach(target: Target, team: string, owner: string) {
     // A listener can change while an older debugger connection remains open.

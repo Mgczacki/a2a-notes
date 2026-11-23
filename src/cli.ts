@@ -21,7 +21,7 @@ const usage = `a2a-notes <command>
   token list | token remove <name>
   open                                    print a one-time link to the review page
   status                                  print the connection and scan status
-  desktop enable --url http://127.0.0.1:P  save the optional Slack Desktop endpoint
+  desktop enable --url http://127.0.0.1:P [--send] [--auto-restart]  save the Slack Desktop endpoint; --auto-restart restarts a fresh Slack without its port
   desktop disable                         remove the endpoint from config
   desktop probe --url URL [--seconds 30]   check the installed app without delivering notes
   desktop restart-slack                   quit Slack Desktop and start it with its debugging port (macOS)
@@ -76,7 +76,7 @@ switch (cmd) {
     const config = readConfig(dir);
     if (sub === 'enable') {
       const url = desktopURL(flag('--url') || '').origin;
-      config.desktop = { url, ...(has('--send') ? {send:true} : {}) }; savePrivate(join(dir, 'config.json'), config);
+      config.desktop = { url, ...(has('--send') ? {send:true} : {}), ...(has('--auto-restart') ? {autoRestart:true} : {}) }; savePrivate(join(dir, 'config.json'), config);
       console.log('Saved the Slack Desktop endpoint. Restart A2A Notes to connect.');
     } else if (sub === 'disable') {
       throw new Error('Slack Desktop is the only Slack transport. Disconnect it on the review page.');

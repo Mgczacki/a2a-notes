@@ -5,6 +5,7 @@
 - Find Slack's native functions by name instead of pinned module hashes. Slack 4.49 renamed every pinned module.
 - Require exactly one store function, one request queue, and one `apiCall` thunk. Otherwise make no call.
 - Pass the workspace store to the request queue, as Slack 4.49 requires.
+- Add the opt-in `desktop.autoRestart` setting. It restarts a Slack app that started less than two minutes ago without its debugging port, at most three times in one hour.
 
 ## 0.14.0
 
