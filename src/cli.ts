@@ -7,7 +7,7 @@ import { Clients, ROLES } from './clients.ts';
 import { runBridge } from './bridge.ts';
 import { startFakeSlack } from './fake-slack.ts';
 import { savePrivate, type Role } from './store.ts';
-import { SlackDesktopHook, desktopURL, restartSlackDesktop } from './slack-desktop.ts';
+import { SlackDesktopHook, desktopURL, restartSlackDesktop, slackProfileDir } from './slack-desktop.ts';
 import { SlackTransport } from './slack.ts';
 
 const args = process.argv.slice(2);
@@ -21,10 +21,10 @@ const usage = `a2a-notes <command>
   token list | token remove <name>
   open                                    print a one-time link to the review page
   status                                  print the connection and scan status
-  desktop enable --url http://127.0.0.1:P [--send] [--auto-restart]  save the Slack Desktop endpoint; --auto-restart restarts a fresh Slack without its port
+  desktop enable --url http://127.0.0.1:P [--send] [--auto-restart] [--profile-dir D]  save the Slack Desktop endpoint; --auto-restart starts the A2A Notes Slack window when it does not run
   desktop disable                         remove the endpoint from config
   desktop probe --url URL [--seconds 30]   check the installed app without delivering notes
-  desktop restart-slack                   quit Slack Desktop and start it with its debugging port (macOS)
+  desktop restart-slack                   start the A2A Notes Slack window with its own profile and debugging port (macOS)
   stop                                    stop the running service
   bridge [--url URL]                      stdio MCP bridge; reads the token from A2A_NOTES_TOKEN
   service-file                            print a macOS LaunchAgent file that starts the service at sign-in
@@ -76,7 +76,7 @@ switch (cmd) {
     const config = readConfig(dir);
     if (sub === 'enable') {
       const url = desktopURL(flag('--url') || '').origin;
-      config.desktop = { url, ...(has('--send') ? {send:true} : {}), ...(has('--auto-restart') ? {autoRestart:true} : {}) }; savePrivate(join(dir, 'config.json'), config);
+      config.desktop = { url, ...(has('--send') ? {send:true} : {}), ...(has('--auto-restart') ? {autoRestart:true} : {}), ...(flag('--profile-dir') ? {profileDir: flag('--profile-dir')} : {}) }; savePrivate(join(dir, 'config.json'), config);
       console.log('Saved the Slack Desktop endpoint. Restart A2A Notes to connect.');
     } else if (sub === 'disable') {
       throw new Error('Slack Desktop is the only Slack transport. Disconnect it on the review page.');
@@ -96,8 +96,9 @@ switch (cmd) {
         console.log(JSON.stringify({ ...hook.status(), app: slack.viewStatus(), events, delivered: false }, null, 2));
       } finally { await hook.close(); rmSync(temporary, { recursive: true, force: true }); }
     } else if (sub === 'restart-slack') {
-      await restartSlackDesktop(desktopURL(config.desktop?.url || config.slack?.desktopUrl || 'http://127.0.0.1:19322'));
-      console.log('Slack Desktop restarted with its loopback debugging port.');
+      const profileDir = slackProfileDir(dir, config.desktop?.profileDir);
+      await restartSlackDesktop(desktopURL(config.desktop?.url || config.slack?.desktopUrl || 'http://127.0.0.1:19322'), {profileDir});
+      console.log(`The A2A Notes Slack window runs with profile ${profileDir} and its loopback debugging port. Sign in there once.`);
     } else throw new Error('Use desktop enable, disable, probe, or restart-slack.');
     break;
   }

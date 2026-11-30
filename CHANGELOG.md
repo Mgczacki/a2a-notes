@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.0
+
+- Run A2A Notes' own Slack instance with a separate profile (`<data dir>/slack-profile`, or `desktop.profileDir`). Packaged Slack 4.53 and later refuses a debugging port on its default profile and exits.
+- `desktop restart-slack`, the review page button, and `a2anotes_restart_slack` stop and start only that instance with `open -n`. They never quit the person's own Slack.
+- `desktop.autoRestart` now starts the A2A Notes Slack instance when it does not run, at most three times in one hour.
+- Add `--profile-dir` to `desktop enable`.
+
 ## 0.15.0
 
 - Find Slack's native functions by name instead of pinned module hashes. Slack 4.49 renamed every pinned module.

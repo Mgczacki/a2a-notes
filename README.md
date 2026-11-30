@@ -24,6 +24,7 @@ The connector keeps the existing sender checks and action approval rules.
 ## Install and start
 
 Slack Desktop must run on macOS with a loopback debugging port.
+A2A Notes starts its own Slack instance with a separate profile, because Slack 4.53 and later refuses the port on the default profile.
 No registered Slack app or OAuth token is required.
 
 - Install the package with `pnpm install` and `pnpm build`.
@@ -287,7 +288,7 @@ These are the self-conversation, conversations of sent notes, and conversations 
 The protocol store removes duplicate delivery by the original Slack message reference.
 This version does not recover a complete workspace history.
 The connector also listens to Slack sockets that opened before A2A Notes started. It reads each such message back from Slack before intake.
-If Slack starts without its debugging port, use **Restart Slack for A2A Notes** on the review page or `a2a-notes desktop restart-slack` (macOS).
+If the A2A Notes Slack window does not run, use **Restart Slack for A2A Notes** on the review page or `a2a-notes desktop restart-slack` (macOS). It never quits your own Slack.
 
 ## Checks
 

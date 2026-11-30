@@ -125,13 +125,20 @@ test('ps elapsed times parse into seconds', async () => {
   assert.equal(parseElapsed('02:00:01'), 7201); assert.equal(parseElapsed('1-00:00:00'), 86400); assert.equal(parseElapsed('bad'), Infinity);
 });
 
-test('the opt-in watcher restarts a fresh Slack without its port once, and never without opt-in', async t => {
+test('the A2A Notes Slack profile stays outside the default Slack profile', async () => {
+  const {slackProfileDir} = await import('../src/slack-desktop.ts');
+  assert.equal(slackProfileDir('/data'), '/data/slack-profile');
+  assert.equal(slackProfileDir('/data', '/other/profile/'), '/other/profile');
+  assert.ok(!slackProfileDir('/data').includes('Application Support/Slack'));
+});
+
+test('the opt-in watcher starts a missing A2A Notes Slack window once, and never without opt-in', async t => {
   const identity = () => ({transport: 'slack', address: `slack:TEXAMPLE:${MARIO}`, name: 'Mario', scopes: [], missingScopes: [], optionalMissing: []});
   const make = (autoRestart: boolean, fresh: boolean) => {
     let restarts = 0, checks = 0;
     const hook = new SlackDesktopHook({dir: mkdtempSync(join(tmpdir(), 'desktop-watch-')), config: {url: 'http://127.0.0.1:9', autoRestart},
       identity, verifyEndpoint: async () => { throw new Error('No port.'); }, verifyChannel: async () => true, receive: async () => {},
-      freshSlack: async () => { checks++; return fresh; }, restartSlack: async () => { restarts++; }});
+      missingSlack: async () => { checks++; return fresh; }, restartSlack: async () => { restarts++; }});
     t.after(() => hook.close()); hook.start();
     return {hook, restarts: () => restarts, checks: () => checks};
   };

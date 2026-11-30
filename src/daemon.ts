@@ -10,7 +10,7 @@ import { commandBodyChecker, commandReviewer } from './checks.ts';
 import { startHttp } from './http.ts';
 import { NotesService } from './service.ts';
 import { SlackTransport, type SlackConfig } from './slack.ts';
-import { SlackDesktopHook, desktopURL, restartSlackDesktop, type DesktopConfig } from './slack-desktop.ts';
+import { SlackDesktopHook, desktopURL, restartSlackDesktop, slackProfileDir, type DesktopConfig } from './slack-desktop.ts';
 import type { Transport } from './transport.ts';
 import { savePrivate, Store } from './store.ts';
 
@@ -36,6 +36,7 @@ export function readConfig(dir: string): Config {
   if (config.desktop) desktopURL(config.desktop.url);
   if (config.desktop?.send !== undefined && typeof config.desktop.send !== 'boolean') throw new Error('desktop.send must be a boolean.');
   if (config.desktop?.autoRestart !== undefined && typeof config.desktop.autoRestart !== 'boolean') throw new Error('desktop.autoRestart must be a boolean.');
+  if (config.desktop?.profileDir !== undefined && (typeof config.desktop.profileDir !== 'string' || !config.desktop.profileDir.trim())) throw new Error('desktop.profileDir must be a folder path.');
   return config;
 }
 
@@ -83,7 +84,7 @@ export async function startService(dir: string, overrides: Partial<Config> = {},
       stagingDir: config.stagingDir, scanIntervalMs: (config.scanIntervalSeconds ?? 60) * 1000 });
     if (slack instanceof SlackTransport) {
       const owner = service;
-      desktop = new SlackDesktopHook({ config: {url: config.desktop?.url || config.slack.desktopUrl || 'http://127.0.0.1:19322', ...(config.desktop?.send ? {send:true} : {}), ...(config.desktop?.autoRestart ? {autoRestart:true} : {})}, dir,
+      desktop = new SlackDesktopHook({ config: {url: config.desktop?.url || config.slack.desktopUrl || 'http://127.0.0.1:19322', ...(config.desktop?.send ? {send:true} : {}), ...(config.desktop?.autoRestart ? {autoRestart:true} : {}), ...(config.desktop?.profileDir ? {profileDir: config.desktop.profileDir} : {})}, dir,
         identity: () => slack.identity(), verifyChannel: channel => slack.verifyDesktopChannel(channel),
         receive: event => owner.receive(event), connection: active => owner.setDesktopListening(active) });
       service.desktopStatus = () => desktop!.status();
@@ -94,7 +95,7 @@ export async function startService(dir: string, overrides: Partial<Config> = {},
     const secretFile = join(dir, 'local-secret');
     const secret = randomBytes(32).toString('base64url');
     savePrivate(secretFile, secret);
-    const server = await startHttp({ service, clients, port: config.port, host: config.host, ...(slack instanceof SlackTransport ? {slack, restartSlack: () => restartSlackDesktop(desktopURL(config.desktop?.url || config.slack.desktopUrl || 'http://127.0.0.1:19322'))} : {}), onStop,
+    const server = await startHttp({ service, clients, port: config.port, host: config.host, ...(slack instanceof SlackTransport ? {slack, restartSlack: () => restartSlackDesktop(desktopURL(config.desktop?.url || config.slack.desktopUrl || 'http://127.0.0.1:19322'), {profileDir: slackProfileDir(dir, config.desktop?.profileDir)})} : {}), onStop,
       local: given => { const a = Buffer.from(given), b = Buffer.from(secret); return a.length === b.length && timingSafeEqual(a, b); } });
     service.start(); desktop?.start();
     savePrivate(join(dir, 'service.json'), { url: server.url, pid: process.pid, started: new Date().toISOString() });

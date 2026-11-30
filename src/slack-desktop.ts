@@ -1,9 +1,9 @@
 // Reads Slack Desktop events and optionally sends approved notes. It does not return credential values.
 import WebSocket, { type RawData } from 'ws';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { readSlackText, DATA_MARKER } from './slack-format.ts';
 import { savePrivate } from './store.ts';
 import { TransportError, type Identity, type Received } from './transport.ts';
@@ -11,8 +11,9 @@ import { DesktopDeliveries } from './slack-desktop-delivery.ts';
 import { NATIVE_FUNCTIONS, type DesktopPost, type DesktopReaction, type DesktopRead, type DesktopFile, type NativeResult } from './slack-desktop-native.ts';
 import { decode } from './protocol.ts';
 
-// autoRestart: restart a freshly started Slack that has no debugging port. The person opts in.
-export interface DesktopConfig { url: string; send?: boolean; autoRestart?: boolean }
+// autoRestart: start the A2A Notes Slack instance when it does not run. The person opts in.
+// profileDir: the Slack profile of that instance. The default is slack-profile in the data folder.
+export interface DesktopConfig { url: string; send?: boolean; autoRestart?: boolean; profileDir?: string }
 export interface DesktopStatus {
   enabled: boolean; connected: boolean; accountVerified: boolean; listening: boolean; lastEventAt?: string;
   pending: number; error?: string;
@@ -89,42 +90,56 @@ export async function uploadSignedFile(value: string, bytes: Buffer, fetcher: ty
     0,'files.upload',response.status);
 }
 
-// Quits Slack Desktop and starts it again with its debugging port on loopback. Unsent Slack drafts stay in the app.
-// It refuses other platforms because the endpoint check uses macOS tools.
-export async function restartSlackDesktop(endpoint: URL, options: {timeoutMs?: number} = {}): Promise<void> {
-  if (process.platform !== 'darwin') throw new Error('Restarting Slack Desktop currently supports macOS.');
-  const run = promisify(execFile), deadline = Date.now() + (options.timeoutMs ?? 60_000);
-  const running = async () => { try { await run('/usr/bin/pgrep', ['-x', 'Slack'], {timeout: 3000}); return true; } catch { return false; } };
-  if (await running()) {
-    await run('/usr/bin/osascript', ['-e', 'tell application id "com.tinyspeck.slackmacgap" to quit'], {timeout: 15_000});
-    while (await running()) {
-      if (Date.now() > deadline) throw new Error('Slack did not quit. It was not started again.');
-      await new Promise(r => setTimeout(r, 500));
-    }
+// Packaged Slack (4.53 and later) refuses a debugging port on its default profile: it exits with
+// "Refusing to launch: --remote-debugging-port requires --user-data-dir pointing outside the default profile".
+// A2A Notes therefore runs its own Slack instance with a separate profile. The person's own Slack stays as it is.
+export const slackProfileDir = (dir: string, profileDir?: string) => resolve(profileDir || join(dir, 'slack-profile'));
+const SLACK_APP = '/Applications/Slack.app';
+
+// Main Slack processes that use this profile. Helper processes have other names, so pgrep -x skips them.
+export async function slackProfileProcesses(profileDir: string): Promise<number[]> {
+  if (process.platform !== 'darwin') return [];
+  const run = promisify(execFile), flag = `--user-data-dir=${profileDir}`;
+  let pids: string[];
+  try { pids = (await run('/usr/bin/pgrep', ['-x', 'Slack'], {timeout: 3000})).stdout.trim().split(/\s+/).filter(p => /^\d+$/.test(p)); }
+  catch { return []; }
+  const found: number[] = [];
+  for (const pid of pids) {
+    try {
+      const args = (await run('/bin/ps', ['-ww', '-p', pid, '-o', 'args='], {timeout: 3000})).stdout.trim();
+      if (args.includes(`${flag} `) || args.endsWith(flag)) found.push(Number(pid));
+    } catch {}
   }
-  await run('/usr/bin/open', ['-a', '/Applications/Slack.app', '--args', '--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${endpoint.port}`], {timeout: 15_000});
+  return found;
+}
+
+// Stops the A2A Notes Slack instance and starts it again with its debugging port on loopback.
+// It never quits the person's own Slack. It refuses other platforms because the endpoint check uses macOS tools.
+export async function restartSlackDesktop(endpoint: URL, options: {profileDir: string; timeoutMs?: number}): Promise<void> {
+  if (process.platform !== 'darwin') throw new Error('Restarting Slack Desktop currently supports macOS.');
+  const run = promisify(execFile), deadline = Date.now() + (options.timeoutMs ?? 60_000), profileDir = resolve(options.profileDir);
+  mkdirSync(profileDir, {recursive: true, mode: 0o700});
+  for (const pid of await slackProfileProcesses(profileDir)) { try { process.kill(pid, 'SIGTERM'); } catch {} }
+  while ((await slackProfileProcesses(profileDir)).length) {
+    if (Date.now() > deadline) throw new Error('The A2A Notes Slack window did not quit. It was not started again.');
+    await new Promise(r => setTimeout(r, 500));
+  }
+  // -n starts a new instance next to the person's own Slack
+  await run('/usr/bin/open', ['-n', '-a', SLACK_APP, '--args', `--user-data-dir=${profileDir}`,
+    '--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${endpoint.port}`], {timeout: 15_000});
   for (;;) {
     try { await verifySlackDesktopEndpoint(endpoint); return; } catch {}
-    if (Date.now() > deadline) throw new Error('Slack started, but its debugging port did not open. Quit Slack and try again.');
+    if (Date.now() > deadline) throw new Error('Slack started, but its debugging port did not open. Check that no other program uses the port.');
     await new Promise(r => setTimeout(r, 500));
   }
 }
 
-// Finds a Slack Desktop process that started without its debugging port within the last two minutes.
-// Returns false when no such process exists, Slack already has its port, or the platform is not macOS.
-export async function freshSlackWithoutPort(endpoint: URL, maxAgeSeconds = 120): Promise<boolean> {
+// True when the A2A Notes Slack instance does not run and its debugging port does not answer.
+// Returns false on other platforms.
+export async function slackProfileMissing(endpoint: URL, profileDir: string): Promise<boolean> {
   if (process.platform !== 'darwin') return false;
-  const run = promisify(execFile);
-  let pids: string[];
-  try { pids = (await run('/usr/bin/pgrep', ['-x', 'Slack'], {timeout: 3000})).stdout.trim().split(/\s+/).filter(p => /^\d+$/.test(p)); }
-  catch { return false; }
-  if (!pids.length) return false;
-  try { await verifySlackDesktopEndpoint(endpoint); return false; } catch {}
-  const ages = await Promise.all(pids.map(async pid => {
-    try { return parseElapsed((await run('/bin/ps', ['-p', pid, '-o', 'etime='], {timeout: 3000})).stdout.trim()); } catch { return Infinity; }
-  }));
-  // The oldest Slack process is the main app. Helper processes start later.
-  return Math.max(...ages) <= maxAgeSeconds;
+  if ((await slackProfileProcesses(resolve(profileDir))).length) return false;
+  try { await verifySlackDesktopEndpoint(endpoint); return false; } catch { return true; }
 }
 // Reads ps etime: [[dd-]hh:]mm:ss.
 export function parseElapsed(value: string): number {
@@ -206,7 +221,7 @@ export class SlackDesktopHook {
     fetcher?: typeof fetch;
     uploadFetcher?: typeof fetch;
     verifyEndpoint?: (endpoint: URL) => Promise<void>;
-    freshSlack?: (endpoint: URL) => Promise<boolean>;
+    missingSlack?: (endpoint: URL) => Promise<boolean>;
     restartSlack?: (endpoint: URL) => Promise<void>;
   }) {
     this.endpoint = desktopURL(options.config.url);
@@ -454,7 +469,7 @@ export class SlackDesktopHook {
       const active = new Set(targets.map(t => t.id));
       for (const [id, socket] of this.sockets) if (!active.has(id)) socket.close();
       for (const target of targets) if (!this.stopped && !this.sockets.has(target.id)) await this.attach(target, match[1], match[2]);
-      if (!targets.length) this.statusValue.error = 'Open the connected workspace in Slack Desktop.';
+      if (!targets.length) this.statusValue.error = 'Sign in to the connected workspace in the A2A Notes Slack window.';
     } catch {
       this.statusValue.error = 'Slack Desktop debugging is not reachable. App message recovery remains available.';
       await this.autoRestart();
@@ -468,12 +483,13 @@ export class SlackDesktopHook {
     if (!this.options.config.autoRestart || this.stopped || Date.now() - this.autoChecked < 15_000) return;
     this.autoChecked = Date.now();
     this.autoRestarts = this.autoRestarts.filter(at => Date.now() - at < 3_600_000);
-    if (this.autoRestarts.length >= 3) { this.statusValue.error = 'Slack Desktop restarted 3 times in one hour without its debugging port. Restart it from Taskboard.'; return; }
+    if (this.autoRestarts.length >= 3) { this.statusValue.error = 'The A2A Notes Slack window started 3 times in one hour. Restart it from Taskboard.'; return; }
     try {
-      if (!await (this.options.freshSlack || freshSlackWithoutPort)(this.endpoint)) return;
+      const profileDir = slackProfileDir(this.options.dir, this.options.config.profileDir);
+      if (!await (this.options.missingSlack || (e => slackProfileMissing(e, profileDir)))(this.endpoint)) return;
       this.autoRestarts.push(Date.now());
       this.statusValue.lastAutoRestartAt = new Date().toISOString();
-      await (this.options.restartSlack || restartSlackDesktop)(this.endpoint);
+      await (this.options.restartSlack || (e => restartSlackDesktop(e, {profileDir})))(this.endpoint);
     } catch { this.statusValue.error = 'Slack Desktop could not restart with its debugging port. Restart it from Taskboard.'; }
   }
   private async attach(target: Target, team: string, owner: string) {

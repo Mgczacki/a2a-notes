@@ -13,8 +13,16 @@ Slack does not document this app connection as a supported integration.
 The debugging port gives local processes access to the app.
 Restrict it to loopback on a trusted computer.
 
-- Quit Slack normally.
-- Start it with `open -a /Applications/Slack.app --args --remote-debugging-address=127.0.0.1 --remote-debugging-port=19322`.
+Packaged Slack 4.53 and later refuses a debugging port on its default profile.
+It exits with `Refusing to launch: --remote-debugging-port requires --user-data-dir pointing outside the default profile`.
+A2A Notes therefore uses its own Slack instance with a separate profile.
+Your own Slack stays open, and its profile never gets a debugging port.
+The profile folder is `slack-profile` in the data folder. Set `desktop.profileDir` to change it.
+The new profile starts signed out. Sign in to the workspace in that window once.
+That window also shows notifications. You can turn them off in its preferences.
+
+- Start the A2A Notes Slack window with `a2a-notes desktop restart-slack`.
+- The command runs `open -n -a /Applications/Slack.app --args --user-data-dir=<profile> --remote-debugging-address=127.0.0.1 --remote-debugging-port=19322`.
 - Write settings with `a2a-notes init --team-id <workspace ID> --desktop-url http://127.0.0.1:19322`.
 - Start A2A Notes with `a2a-notes serve`.
 - Use Connect Slack Desktop on the review page.
@@ -36,13 +44,14 @@ Page code can call that listener binding, so the connector reads each forwarded 
 The sender, conversation, thread, and text must match the Slack record before intake.
 Slack needs no restart after A2A Notes restarts.
 
-Slack must start with its debugging port. A Slack update, a reboot, or a manual restart starts it without the port.
-Use `a2a-notes desktop restart-slack`, the review page button, or the person-only MCP tool `a2anotes_restart_slack` to restart it with the port.
+The A2A Notes Slack window must run for the connector. A reboot or a quit stops it.
+Use `a2a-notes desktop restart-slack`, the review page button, or the person-only MCP tool `a2anotes_restart_slack` to start it again.
+The restart stops only the processes that use the A2A Notes profile. It never quits your own Slack.
 This restart supports macOS only. Slack keeps unsent drafts.
 
-Add `--auto-restart` to `a2a-notes desktop enable` to restart Slack automatically.
+Add `--auto-restart` to `a2a-notes desktop enable` to start the window automatically.
 The service then checks every 15 seconds while Slack is unreachable.
-It restarts Slack only when the Slack app started less than two minutes ago without its port.
+It starts the window only when no Slack process uses the A2A Notes profile and the port does not answer.
 It makes at most three automatic restarts in one hour. After that, the status asks for a manual restart.
 Each pending event enters `desktop-events.json` before intake.
 The adapter checks the direct message conversation with `conversations.info`.
