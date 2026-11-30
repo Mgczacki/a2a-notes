@@ -9,7 +9,7 @@ import { DEFAULT_POLICY, type Policy } from './policy.ts';
 import type { BodyCheck, ReviewResult } from './checks.ts';
 
 export type Role = 'person' | 'reviewer' | 'agent';
-export type OutState = 'draft' | 'approved' | 'queued' | 'sending' | 'sent' | 'delivery_uncertain' | 'permanent_failure' | 'rejected';
+export type OutState = 'draft' | 'approved' | 'sending' | 'sent' | 'delivery_uncertain' | 'queued' | 'permanent_failure' | 'rejected';
 export type InState = 'held' | 'approved' | 'rejected' | 'failed' | 'quarantined';
 
 export interface StoredFile {
@@ -17,6 +17,25 @@ export interface StoredFile {
   created: string; stagedBy?: string; agentRequest?: AgentRequest;
 }
 export interface Approval { by: 'person' | 'reviewer'; actor: string; at: string; hash: string; policyVersion: number }
+export interface Delivery {
+  hash: string; actor: string; attempts: number; rateLimits: number; nextAttemptAt?: string;
+  lastMethod?: string; lastStatus?: number; lastRequestId?: string; lastRetryAfter?: number;
+  stoppedAt?: string; failureCode?: string; uncertain?: boolean;
+}
+export interface SendCheckpoint {
+  channel?: string; postStarted?: boolean; reconcileCursor?: string;
+  // The posted note that still needs its Slack files attached.
+  postedTs?: string;
+  postTransport?: 'web-api' | 'desktop';
+  uploads: Record<string, { fileId: string; url?: string; phase: 'allocated' | 'uploaded' | 'completing' | 'complete' }>;
+}
+export interface Acknowledgement {
+  by: string; requestedBy: string; hash: string; requestedAt: string;
+  status: 'pending' | 'confirmed' | 'failed'; attempts: number; nextAttemptAt?: string;
+  confirmedAt?: string; error?: string; failureCode?: string;
+}
+export type AgentDeliveryStatus = 'unassigned' | 'notification_pending' | 'notified';
+export interface DeliveryNotice extends Acknowledgement { deliveryStatus: AgentDeliveryStatus; operationId: string; uncertain?: boolean }
 export interface Note {
   id: string; messageId: string; direction: 'in' | 'out'; state: OutState | InState;
   from: string; to: string; peerName?: string; subject: string; body: string; audience: Audience;
@@ -28,6 +47,15 @@ export interface Note {
   // hash and never goes over the transport (src/service.ts checkMetadata)
   metadata?: Metadata;
   createdBy?: { session: string; role: Role };
+  source?: 'human_reply' | 'human_message';
+  directTarget?: string;
+  // Only the service writes this after it checks a native Slack message in the owner's self-conversation.
+  ownerMessage?: { address: string; hash: string };
+  acknowledgement?: Acknowledgement;
+  agentDelivery?: { status: AgentDeliveryStatus; updatedAt: string };
+  deliveryNotice?: DeliveryNotice;
+  delivery?: Delivery;
+  checkpoint?: SendCheckpoint;
   transport?: { name: string; channel?: string; ts?: string; threadTs?: string; files?: Record<string, string> };
   failure?: { code: string; reason: string; raw?: string };
   error?: string; seen?: string; created: string; updated: string; sendStartedAt?: string; sentAt?: string;
@@ -52,11 +80,13 @@ export function savePrivate(path: string, data: unknown) {
   const fd = openSync(temp, 'wx', 0o600);
   try { writeFileSync(fd, typeof data === 'string' ? data : JSON.stringify(data, null, 2)); fsyncSync(fd); } finally { closeSync(fd); }
   renameSync(temp, path);
+  const dirFd = openSync(dirname(path), 'r');
+  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
 }
 
-export function noteHash(n: Pick<Note, 'messageId' | 'to' | 'subject' | 'body' | 'audience' | 'threadId' | 'replyTo'>, files: Pick<StoredFile, 'id' | 'name' | 'size' | 'sha256' | 'kind'>[]) {
+export function noteHash(n: Pick<Note, 'messageId' | 'to' | 'subject' | 'body' | 'audience' | 'threadId' | 'replyTo' | 'directTarget'>, files: Pick<StoredFile, 'id' | 'name' | 'size' | 'sha256' | 'kind'>[]) {
   return createHash('sha256').update(JSON.stringify(['a2anotes-note/1', n.messageId, n.to, n.subject, n.body, n.audience, n.threadId, n.replyTo,
-    files.map(f => [f.kind, f.id, f.name, f.size, f.sha256])])).digest('hex');
+    files.map(f => [f.kind, f.id, f.name, f.size, f.sha256]), ...(n.directTarget ? [n.directTarget] : [])])).digest('hex');
 }
 
 const MAX_NOTES = 20_000, MAX_AUDIT = 5000, MAX_REQUESTS = 5000;

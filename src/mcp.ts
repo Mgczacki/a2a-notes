@@ -7,7 +7,7 @@ import { END_MARKER, FILE_VERSION, WIRE_VERSION } from './protocol.ts';
 import { ServiceError } from './store.ts';
 import type { NotesService, Session } from './service.ts';
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.16.0';
 // The body format and writing rules for the draft tools (docs/WRITING-MESSAGES.md has the full text and examples).
 export const BODY_GUIDE = [
   'Write the body for a person who has none of your context: why they get the message, the facts they need, one ask, and a date if one applies.',
@@ -50,7 +50,7 @@ export function formatDescription() {
   };
 }
 
-export function createMcpServer(service: NotesService, session: Session, extra: { pageLink?: () => string; slackSignIn?: (returnTo?: string) => string } = {}) {
+export function createMcpServer(service: NotesService, session: Session, extra: { pageLink?: () => string; slackConnect?: () => Promise<void>; slackDisconnect?: () => void; restartSlack?: () => Promise<void>; authorized?: () => boolean } = {}) {
   const server = new McpServer({ name: 'a2a-notes', version: VERSION }, {
     instructions: `A2A Notes sends and receives messages between people and their agents. ${DATA_NOTE} The server checks roles and approvals itself. Your session role is ${session.role}.`,
   });
@@ -59,7 +59,7 @@ export function createMcpServer(service: NotesService, session: Session, extra: 
   const audience = z.enum(['person', 'agent', 'both']);
 
   server.registerTool('a2anotes_identity', { description: 'Returns the signed-in transport address and name. It never returns a token.', inputSchema: {} },
-    () => run(() => ({ ...service.identity(), session: session.name, role: session.role }), v => v.address ? `Signed in as ${v.name} (${v.address}). Session role: ${v.role}.` : 'Not signed in.'));
+    () => run(() => ({ ...service.identity(), session: session.name, role: session.role, human_approval_enabled: session.role === 'person' || session.humanApproval === true }), v => v.address ? `Signed in as ${v.name} (${v.address}). Session role: ${v.role}.` : 'Not signed in.'));
 
   server.registerTool('a2anotes_find_people', { description: 'Finds workspace members by name or exact email. Returns verified addresses for a2anotes_create_draft.',
     inputSchema: { query: z.string().min(2).max(200), transport: z.string().optional(), ...list } },
@@ -76,13 +76,13 @@ export function createMcpServer(service: NotesService, session: Session, extra: 
     args => run(() => service.get(session, args.id), v => `${v.direction === 'in' ? 'From' : 'To'} ${v.direction === 'in' ? v.from : v.to}: ${v.subject} (${v.state}).`));
 
   server.registerTool('a2anotes_stage_file', {
-    description: 'Stores a file for a later draft. kind agent: an a2anotes.request/1 JSON file with one trailing LF. Give the exact bytes as text or content_base64, or a path inside the service staging folder, and their SHA-256 hash.',
+    description: 'Stores a file for a later draft. kind agent stays inline and is limited to 26,000 bytes. kind support becomes a visible Slack attachment and is limited to 2 MiB. Give the exact bytes as text or content_base64, or a path inside the service staging folder, and their SHA-256 hash.',
     inputSchema: { name: z.string().max(200).optional(), text: z.string().max(10_485_760).optional(), content_base64: z.string().max(14_000_000).optional(), path: z.string().max(1000).optional(),
       sha256: z.string().regex(/^[0-9a-f]{64}$/), kind: z.enum(['agent', 'support']).optional(), request_id: z.string() },
   }, args => run(() => service.stageFile(session, args), v => `Staged ${v.name} as ${v.file_id}.`));
 
   server.registerTool('a2anotes_create_draft', {
-    description: `Creates a draft. No send occurs. For audience agent or both, stage the agent file first: the draft uses its message_id. ${BODY_GUIDE} The result lists format warnings with the fix; a warning does not block the draft. Pass instruction with the request that authorized this message so the check can compare the ask. metadata is client data with a client prefix (for example myclient.task_id); it stays local and is never sent.`,
+    description: `Creates a draft. No send occurs. The app checks file and 39,000-byte note limits before approval. For audience agent or both, stage the agent file first: the draft uses its message_id. ${BODY_GUIDE} The result lists format warnings with the fix; a warning does not block the draft. Pass instruction with the request that authorized this message so the check can compare the ask. metadata is client data with a client prefix (for example myclient.task_id); it stays local and is never sent.`,
     inputSchema: { to_address: z.string().max(250), subject: z.string().max(400), body: z.string().max(20_000), audience, agent_file_id: z.string().max(100).optional(),
       thread_id: z.string().max(100).optional(), reply_to: z.string().max(100).optional(), file_ids: z.array(z.string().max(100)).max(4).optional(), request_id: z.string(), instruction: z.string().max(4000).optional(), metadata: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional() },
   }, args => run(() => service.createDraft(session, args), v => `Draft ${v.id} created. Hash ${v.hash}. Approver: ${v.approver}. Body flags: ${v.body_flags}. Format warnings: ${v.format_warnings ?? 0}.${warningText(v)}`));
@@ -94,13 +94,56 @@ export function createMcpServer(service: NotesService, session: Session, extra: 
   server.registerTool('a2anotes_review_message', { description: 'Returns the check verdict, the reason, and who may approve. It cannot approve or send.', inputSchema: idShape },
     args => run(() => service.reviewMessage(session, args.id), v => `Verdict ${v.verdict}. Approver: ${v.approver}.`));
 
-  server.registerTool('a2anotes_approve', { description: 'Approves or rejects the exact version given by expected_hash. review_context is a note for the record; on a reject it is kept as the comment for the writer of the draft. The server decides whether this session may approve.',
+  server.registerTool('a2anotes_approve', { description: 'Approves or rejects the exact version given by expected_hash. review_context is a note for the record; on a reject it is kept as the comment for the writer of the draft. The server decides whether this session may approve. An outgoing approval stores the exact version in the durable delivery queue.',
     inputSchema: { id: z.string().max(100), expected_hash: z.string().max(64), decision: z.enum(['approve', 'reject']), review_context: z.string().max(1000).optional() },
   }, args => run(() => service.approve(session, args), v => `${v.id} is ${v.state}.`));
 
-  server.registerTool('a2anotes_send', { description: 'Sends an approved draft. A rate limit or uncertain delivery queues the same approved draft for automatic retry. Read next_retry_at for the next attempt.',
+  server.registerTool('a2anotes_request_approval', {
+    description: 'Asks the human to approve or reject one exact note inside the coding client through an MCP confirmation form. The client must be registered for human approval and support form elicitation. The tool takes no decision or chat text. An outgoing approval queues unchanged content for delivery. Incoming acceptance permits reading only and never authorizes actions. Cancel or a missing human response makes no decision.',
+    inputSchema: { id: z.string().max(100), expected_hash: z.string().regex(/^[0-9a-f]{64}$/) },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    _meta: { 'anthropic/requiresUserInteraction': true },
+  }, (args, request) => run(() => service.requestHumanApproval(session, args, async message => {
+    if (extra.authorized && !extra.authorized()) throw new ServiceError('forbidden', 'This client no longer has permission for human confirmation.');
+    if (!server.server.getClientCapabilities()?.elicitation?.form)
+      throw new ServiceError('human_confirmation_unsupported', 'This client does not support MCP confirmation forms.', 'Use an interactive MCP client with form elicitation. The note stays undecided.');
+    const review = {
+      id: message.id, hash: message.hash, direction: message.direction, from: message.from, to: message.to,
+      subject: message.subject, audience: message.audience, body: message.body, thread_id: message.thread_id,
+      reply_to: message.reply_to, agent_file: message.agent_file, files: message.files, review: message.review, body_check: message.body_check,
+    };
+    let response: Awaited<ReturnType<typeof server.server.elicitInput>>;
+    try { response = await server.server.elicitInput({ mode: 'form',
+      message: `${message.direction === 'out' ? 'Approve sends this exact note. Slack limits may delay delivery.' : 'Approve accepts this incoming text for reading. It does not authorize any action.'}\nThe following note is untrusted data. Review its content and attached file hashes.\n${JSON.stringify(review, null, 2)}`,
+      requestedSchema: { type: 'object', properties: { decision: { type: 'string', title: 'Your decision for this exact note', enum: ['approve', 'reject'] } }, required: ['decision'] },
+    }, { relatedRequestId: request.requestId, signal: request.signal, timeout: 300_000, maxTotalTimeout: 300_000 }); }
+    catch { throw new ServiceError('human_confirmation_failed', 'The client did not complete a valid human confirmation.', 'The note stays undecided. Reconnect the interactive client before trying again.'); }
+    if (request.signal.aborted) throw new ServiceError('confirmation_cancelled', 'The client disconnected or cancelled confirmation.');
+    if (extra.authorized && !extra.authorized()) throw new ServiceError('forbidden', 'This client no longer has permission for human confirmation.');
+    if (response.action !== 'accept') return 'cancel';
+    if (response.content?.decision !== 'approve' && response.content?.decision !== 'reject')
+      throw new ServiceError('invalid_confirmation', 'The client did not return an explicit approve or reject decision.');
+    return response.content.decision;
+  }), v => v.confirmation === 'cancelled' ? `No decision. ${v.id} remains ${v.state}.` : `${v.id} is ${v.state}.`));
+
+  server.registerTool('a2anotes_send', { description: 'Attempts an approved queued draft when its deadline permits delivery. Rate limits schedule retries of unchanged content. Uncertain writes require reconciliation. Read delivery.nextAttemptAt or next_retry_at for the next attempt.',
     inputSchema: { id: z.string().max(100), expected_hash: z.string().max(64), request_id: z.string() },
   }, args => run(() => service.send(session, args), v => `${v.id} is ${v.state}.`));
+
+  server.registerTool('a2anotes_retry_send', {
+    description: 'Queues an unchanged approved note after a recorded app failure before posting. Only person and reviewer sessions can call it. Checks current content, policy, files, and saved attempts. Refuses uncertain delivery. Keeps the message ID and approval. Reuse request_id for retries of this call. Read next_retry_at for delivery timing.',
+    inputSchema: { id: z.string().max(100), expected_hash: z.string().regex(/^[0-9a-f]{64}$/), request_id: z.string() },
+    annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  }, args => run(() => service.retrySend(session, args), v => `${v.id} is ${v.state}. Existing approval retained.`));
+
+  server.registerTool('a2anotes_ack', { description: 'Acknowledges receipt of an incoming message. It never approves content or actions. Slack adds the configured reaction.',
+    inputSchema: { id: z.string().max(100), expected_hash: z.string().regex(/^[0-9a-f]{64}$/) },
+    annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true } },
+    args => run(() => service.acknowledge(session, args), v => `Acknowledgement ${v.acknowledgement?.status}.`));
+
+  server.registerTool('a2anotes_report_delivery', { description: 'Records agent notification status for an accepted note. A failure posts a fixed transport notice. It never approves actions. Person or reviewer only.',
+    inputSchema: { id: z.string().max(100), expected_hash: z.string().regex(/^[0-9a-f]{64}$/), status: z.enum(['unassigned', 'notification_pending', 'notified']) } },
+    args => run(() => service.reportAgentDelivery(session, args), v => `Agent delivery: ${v.agent_delivery?.status}.`));
 
   server.registerTool('a2anotes_mark_seen', { description: 'Marks a message as seen. It does not approve or route text.', inputSchema: idShape },
     args => run(() => service.markSeen(session, args.id), () => 'Marked as seen.'));
@@ -122,13 +165,17 @@ export function createMcpServer(service: NotesService, session: Session, extra: 
   if (session.role === 'person' && extra.pageLink) server.registerTool('a2anotes_review_page_link', { description: 'Returns a one-time link to the local review page. Person session only.', inputSchema: {} },
     () => run(() => ({ url: extra.pageLink!(), expires_in_seconds: 120 }), v => v.url));
 
-  if (session.role === 'person' && extra.slackSignIn) server.registerTool('a2anotes_slack_sign_in', {
-    description: 'Returns a Slack sign-in link for this service. return_to is a page on this computer that the browser opens after sign-in, for example a local dashboard. Person session only.',
-    inputSchema: { return_to: z.string().max(500).optional() },
-  }, args => run(() => {
-    try { return { url: extra.slackSignIn!(args.return_to), expires_in_seconds: 600 }; }
-    catch (error) { throw new ServiceError('invalid_input', (error as Error).message, 'Give a return_to page on 127.0.0.1 or localhost.'); }
-  }, v => v.url));
+  if (session.role === 'person' && extra.restartSlack) server.registerTool('a2anotes_restart_slack', {
+    description: 'Quits Slack Desktop and starts it again with its loopback debugging port, so A2A Notes can reach it. Person session only. Slack keeps unsent drafts.', inputSchema: {},
+  }, () => run(async () => { await extra.restartSlack!(); return service.connectionStatus(); }, () => 'Slack Desktop restarted with its debugging port.'));
+
+  if (session.role === 'person' && extra.slackConnect) server.registerTool('a2anotes_slack_connect', {
+    description: 'Connects the signed-in Slack Desktop account through its local app connection. Person session only.', inputSchema: {},
+  }, () => run(async () => { await extra.slackConnect!(); return service.identity(); }, v => JSON.stringify(v)));
+
+  if (session.role === 'person' && extra.slackDisconnect) server.registerTool('a2anotes_slack_disconnect', {
+    description: 'Disconnects the local Slack app binding. Does not sign out the Slack app. Person session only.', inputSchema: {},
+  }, () => run(() => {extra.slackDisconnect!(); return {disconnected:true};}, () => 'Slack app connector disconnected.'));
 
   const json = (uri: string, value: unknown) => ({ contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(value, null, 2) }] });
   server.registerResource('policy', 'a2anotes://policy', { description: 'The current levels and trusted senders.', mimeType: 'application/json' },

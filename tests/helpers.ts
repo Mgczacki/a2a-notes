@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { startFakeSlack, type FakeSlack } from '../src/fake-slack.ts';
 import { NotesService, type ServiceOptions, type Session } from '../src/service.ts';
-import { SlackTransport } from '../src/slack.ts';
+import { FakeSlackTransport as SlackTransport } from '../src/fake-slack-transport.ts';
 import { savePrivate, Store } from '../src/store.ts';
 import { sha256, writeAgentFile, type AgentRequest } from '../src/protocol.ts';
 
@@ -28,8 +28,8 @@ export function slackConfig(fake: FakeSlack, extra = {}) {
 // One person's service with a signed-in fake Slack member. The same dir gives the same store after a restart.
 export function personService(fake: FakeSlack, user: string, dir = mkdtempSync(join(tmpdir(), `a2an-${user}-`)), extra: Partial<ServiceOptions> = {}) {
   savePrivate(join(dir, 'slack-credentials.json'), fake.credentials(user));
-  const transport = new SlackTransport(join(dir, 'slack-credentials.json'), slackConfig(fake));
-  const service = new NotesService({ store: new Store(dir), transport, scanIntervalMs: 0, ...extra });
+  const transport = new SlackTransport(join(dir, 'slack-credentials.json'), slackConfig(fake), fetch, { now: extra.now });
+  const service = new NotesService({ store: new Store(dir), transport, scanIntervalMs: 0, retryIntervalMs: 0, ...extra });
   service.start();
   return { dir, service, transport, address: `slack:${fake.team}:${user}` };
 }
@@ -46,3 +46,9 @@ export function stageAgentFile(service: NotesService, session: Session, request:
 }
 
 export const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name));
+
+export async function startTestService(dir: string) {
+  const {startService, readConfig} = await import('../src/daemon.ts');
+  const transport = new SlackTransport(join(dir, 'slack-credentials.json'), readConfig(dir).slack as any, fetch, {disableQuotas:true});
+  return startService(dir, {}, undefined, undefined, {transport});
+}

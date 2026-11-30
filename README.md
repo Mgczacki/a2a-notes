@@ -12,25 +12,35 @@ The wire format is `A2ANotes/1`. The agent file format is `a2anotes.request/1`. 
 - `src/checks.ts`: the body check for outgoing drafts and the content check for both directions.
 - `src/policy.ts`: approval levels 1, 2, and 3.
 - `src/service.ts`: drafts, files, approvals, sends, the inbox, and the Slack scan.
-- `src/slack.ts`: the Slack transport adapter. It uses a Slack user token and OAuth with PKCE.
+- `src/slack.ts`: the Slack transport adapter. It uses the signed-in Slack Desktop app without Web API calls.
 - `src/mcp.ts` and `src/http.ts`: the MCP server on loopback Streamable HTTP, the review page, and the page API.
 - `src/bridge.ts`: a stdio bridge for command-line agents.
 - `src/fake-slack.ts`: a fake Slack Web API for tests and sandboxes.
+- `src/slack-desktop.ts`: a connector for native Slack Desktop events on macOS.
+
+See [Slack Desktop setup](docs/SLACK-DESKTOP.md) for account connection and app requirements.
+The connector keeps the existing sender checks and action approval rules.
 
 ## Install and start
 
-These steps need a Slack app with user token scopes. The Slack app must list `http://localhost:<port>/slack/callback` as a redirect URL.
+Slack Desktop must run on macOS with a loopback debugging port.
+A2A Notes starts its own Slack instance with a separate profile, because Slack 4.53 and later refuses the port on the default profile.
+No registered Slack app or OAuth token is required.
 
-1. Install the package from this repository: `git clone https://github.com/Mgczacki/a2a-notes.git`, then run `pnpm install`, `pnpm build`, and `npm link` in the folder. The package is not on npm.
-2. Write the settings: `a2a-notes init --client-id <Slack client ID> --team-id <Slack team ID> --port 4460`.
-3. Start the service: `a2a-notes serve`. The service prints its address.
-4. Open the review page: `a2a-notes open`. The link works once, within two minutes.
-5. On the review page, select **Connect Slack** and sign in.
-6. Make one client token for each client: `a2a-notes token add <name> --role person|reviewer|agent`. The command prints the token once.
+- Install the package with `pnpm install` and `pnpm build`.
+- Write settings with `a2a-notes init --team-id <Slack workspace ID> --port 4460`.
+- Start the service with `a2a-notes serve`.
+- Open the review page with the link from `a2a-notes open`.
+- Use Connect Slack Desktop to verify the signed-in app account.
 
-To start the service at sign-in on macOS, run `a2a-notes service-file`. It prints a LaunchAgent file and the `launchctl` command. The command does not install the file.
+The default app endpoint is `http://127.0.0.1:19322`.
+Use `--desktop-url` during init to change it.
+See `docs/SLACK-DESKTOP.md` for the app start command.
 
-The data folder is `~/.a2a-notes`, or the folder in `A2A_NOTES_DIR`, or `--dir`. It holds `config.json`, `store.json`, `clients.json`, `slack-credentials.json`, `files/`, and `local-secret`. Each file has mode 0600.
+The data folder defaults to `~/.a2a-notes`.
+`A2A_NOTES_DIR` and `--dir` can select another folder.
+The account binding lives in `slack-app-account.json` and contains no credentials.
+The package ignores old `slack-credentials.json` files and preserves them for rollback.
 
 ## Connect an agent
 
@@ -41,6 +51,82 @@ A command-line agent starts the stdio bridge as an MCP server:
 ```
 
 A client that supports Streamable HTTP connects to `http://127.0.0.1:<port>/mcp` with the header `Authorization: Bearer <token>`. The service refuses a request without a token, a request with a Host header that is not loopback, and a browser request from another origin.
+
+## Approve inside a coding client
+
+Use `a2anotes_request_approval` to review a note inside an interactive MCP client.
+This flow works over Streamable HTTP and the stdio bridge.
+Taskboard and the browser review page are not required for this decision.
+The local service must still run.
+
+Register a trusted client with `a2a-notes token add <name> --role agent --human-approval`.
+Use that token in the MCP configuration above.
+Existing agent tokens retain their current permissions.
+The new permission lets the client relay a human decision through an MCP form.
+It does not let the agent call `a2anotes_approve` directly or change policy.
+
+The flow follows these steps:
+
+- The agent creates a draft and receives its ID and hash.
+- The agent calls `a2anotes_request_approval` with `id` and `expected_hash`.
+- The service asks the client to display a form to the human.
+- The form shows the exact note and attached file hashes.
+- The human selects approve or reject in that form.
+- The service checks the note and current rules again.
+- Outgoing approval enters the durable queue. Incoming approval accepts text for reading under its existing audience rules.
+
+Cancel or decline leaves the note undecided.
+A response must arrive within five minutes.
+Changed content or rules invalidate the open form.
+A revoked client permission also prevents approval.
+An unchanged approved note does not open another form after retries or restart.
+
+### Retry after an app failure before posting
+
+`a2anotes_retry_send` queues the same note under its current approval.
+Only a person or reviewer session can request this retry.
+An agent cannot use this tool to send a note.
+
+The retry requires these conditions:
+
+- The recorded failure occurred before posting.
+- The failure reports unavailable app controls.
+- The content hash still matches the approval.
+- The current policy still permits that approval.
+- The saved file bytes still match their hashes.
+- The connected sender still matches the note.
+- The saved native attempt does not show a post start or receipt.
+- The note has fewer than eight delivery attempts.
+
+Pass the note ID and `expected_hash` with a new `request_id`.
+Reuse that request ID when the same tool call loses its response.
+The service stores the retry request before it returns the note to the queue.
+It retains the message ID and saved progress.
+It does not reset the attempt count.
+Unknown failures and uncertain delivery cannot use this operation.
+Invalid credentials and changed policy cannot use it.
+
+The review page shows **Retry approved note** when the current checks permit retry.
+The Slack adapter waits up to 20 seconds for the native sender.
+If native sending stays unavailable, the adapter stops before posting.
+Message text and tool arguments cannot supply the human decision.
+
+The client must advertise MCP form elicitation.
+A client without that support gets `human_confirmation_unsupported` and makes no decision.
+Claude Code documents its interactive form support in [its MCP guide](https://code.claude.com/docs/en/mcp#respond-to-mcp-elicitation-requests).
+Codex and other clients must advertise that capability on the connection.
+Use a tool timeout of at least 300 seconds when the client permits configuration.
+
+MCP authenticates the client. It cannot prove who pressed a button.
+Register only clients that display approval forms to the human.
+Do not configure hooks to answer these approval forms automatically.
+Treat this token as authority to relay human decisions.
+Held incoming text appears in the human form and stays hidden in agent tool results.
+
+Interactive HTTP sessions expire after ten idle minutes.
+The server permits at most 128 interactive sessions and 128 open confirmations.
+Reconnect after a service restart. Pending forms do not survive restart.
+Stored approvals and the delivery queue do survive restart.
 
 ## Roles
 
@@ -89,24 +175,120 @@ A client can attach `metadata` to a draft in `a2anotes_create_draft` and `a2anot
 
 ## Sending and delivery
 
-The service uploads files before it posts the message. It stores `sending` before the Slack call. A Slack rate limit or an uncertain reply moves the approved draft to `queued`. The stored `next_retry_at` gives the next attempt. The service uses Slack `Retry-After` when Slack sends it. Without that header, the wait starts at 60 seconds and doubles to a maximum of one hour. The service reads queued drafts after a restart. It checks Slack history for the message ID before it posts again. It uses the stored recipient, approved text, and sender name for each retry. It checks the Slack account address against the approved draft. A definite Slack error moves the draft to `permanent_failure`. The person can revise that draft and approve the new version. The review page and message tools show `queued`, `next_retry_at`, `sent`, and `permanent_failure`.
+Outgoing approval stores the note as `queued` before the app acts.
+The worker checks the saved approval and content hash before each attempt.
+The adapter verifies the workspace and account before each app operation.
+It reads Slack records through the app's own API client in the background.
+It never changes the open conversation, types in the composer, or clicks a Slack control.
+It confirms the recipient with `conversations.open` and `users.info`.
+
+The adapter saves `postStarted` before it posts text through `chat.postMessage`.
+A note with files is posted the same way. The adapter then attaches the privately completed files with `chat.update`.
+Slack must show the matching message ID and files before delivery becomes `sent`.
+A later attempt only attaches the files to the posted note.
+After an uncertain post, the adapter searches recent conversation records for that message ID.
+It never repeats an uncertain post.
+
+The service retains its retry deadlines and attempt limit.
+The adapter handles Slack method limits and HTTP errors from the signed file upload URL.
+Existing queue records remain readable.
+Agent request data travels inline in the original message, with a 26,000-byte limit.
+The signed-in app grants each supporting file an upload URL.
+The adapter sends only the checked bytes to that Slack URL, without a cookie or token.
+It completes the file privately, posts the formatted note, and then attaches the file to that note.
+Slack shows the file as an attachment, with a 2 MiB adapter limit per file.
+The adapter checks the original sender and message reference before it returns file bytes through the app.
+It reads attachment metadata with `files.info` before download.
+The protocol still checks each attachment hash.
+A complete app message must fit within 39,000 bytes.
+Draft creation, revision, and approval check these limits before posting.
+Older API file references cannot be downloaded through this connector.
+Old files remain in the local store.
+
+One service process owns each data folder.
+Graceful shutdown waits for active requests.
+
+## Direct human messages in Slack
+
+Write the destination on the first line. Write the message on the next line.
+
+```text
+A2A #430
+Please check the current status.
+```
+
+Taskboard supports these destinations:
+
+- `#430` selects local task number 430.
+- `@controller` selects the local controller.
+- `@research` selects an alias that the user registered in Settings, under Integrations.
+
+Use `A2A @controller` or `A2A @research` as the first line for those destinations.
+The service stores `source: human_message` and `direct_target` from that explicit first line.
+It sets the audience to `agent`. It stores human text without a generated agent file.
+The destination is part of the content hash. Ordinary Slack text and mentions stay outside this flow.
+
+Your native messages in your Slack self-conversation need no acceptance card.
+Slack must identify you as the signed-in member. The conversation must be your self-conversation.
+App posts and bot posts cannot use this rule.
+Message checks and current policy still apply. Quarantine and policy failures stop acceptance.
+The service records acceptance for the exact hash and current policy.
+Taskboard resolves the destination against active local tasks and saves it before delivery.
+An alias change cannot move that saved message to another task.
+An unknown target goes to triage. It does not start another task.
+
+Other senders keep the current acceptance rules.
+Their destination text requests a target. The owner must choose or approve that local target.
+A message never approves a draft or an action that needs separate approval.
+These direct messages contain text only. This feature does not import native Slack attachments.
+
+## Explicit human replies in Slack
+
+The Slack footer displays the exact first line for a reply. A person can submit that line in the direct message conversation or its thread.
+
+```text
+A2A Reply/1 8a5f74c0-5c03-4d97-b4e6-3e72842cfa11
+Yes, Friday works.
+```
+
+The UUID identifies the original note. The receiver verifies these facts before linking the reply:
+
+- Slack identifies the sender as the original recipient.
+- The original note has confirmed delivery.
+- The reply arrives in the original direct message conversation.
+- Any thread reference matches the original Slack thread.
+
+The stored reply has `source: human_reply`. It retains the original audience. It contains human text and no generated agent request. It receives the usual incoming content check and approval requirements.
+A verified native reply from your account in your self-conversation needs no acceptance card.
+This rule keeps the original audience and verified originating task.
+The `allowSelf` setting still controls outgoing self-sends. It does not stop native owner replies. Ordinary Slack text stays outside the inbox. A reply never approves actions.
+
+`reply_to_local` exposes only the verified original note and its local metadata. Clients can use that metadata to find the originating task. Reply text cannot supply a task ID.
+
+The scan reads at most 40 tracked threads each time. A saved cursor keeps a reply from arriving twice. Missing tasks require client triage. Stopped tasks use their client's existing inbox delivery rules.
+
 
 ## Slack display
 
-Each transport adapter formats messages for its own service. `src/slack-format.ts` does this for Slack.
-
-- People read the blocks: the subject as a header, a line of small text with the reader and the sender, the body, the agent file and other files, and a small footer about replies with a **Get A2A Notes** link. The link goes to `slack.projectLink` in `config.json` (default: this repository). An empty value hides the link.
-- The body shows as `rich_text` blocks: a bold title for each titled part, paragraphs, line breaks, lists, quotes, preformatted text, and https links. `src/body-format.ts` reads the body format. A text element in a `rich_text` block is literal text, so no mention or Slack markup in the body becomes active. Version 0.3.0 put the body in a `plain_text` section, and the Slack desktop app showed it as one paragraph without line breaks (observed on 2026-10-02).
-- Each body block holds at most 2,900 characters. A message has at most 50 blocks. A long part splits between paragraphs, sentences, or list items, never inside a word, a link, or code.
-- The `text` field holds a one-line summary for notifications, then `A2A Notes data: ` and the exact `A2ANotes/1` text as one JSON string. Slack shows `text` only in notifications and search when a message has blocks.
-- Slack replaces each newline in `text` with a space when a message has blocks. This was observed in a live test on 2026-09-30. A JSON string has no raw newline, so the exact text survives. The receiver parses the JSON string, then the `A2ANotes/1` text.
-- Text without the data marker goes to the decoder as it is, so an `A2ANotes/1` post without blocks still arrives.
-
-A post with a user token through a Slack app has `bot_id` and `app_id` set. The scan accepts it and takes the sender from the event `user`.
+The app connector composes a readable subject and body.
+The footer gives the explicit reply marker and acknowledgement meaning.
+The final line contains the exact protocol text as a JSON string.
+JSON escapes preserve machine content without active mention text.
+The app connector does not create Web API blocks.
+Older messages with blocks remain readable through their saved data marker.
 
 ## Scanning and restart
 
-The service scans direct messages every 60 seconds by default. Each scan reads at most 40 conversations, oldest cursor first. With more than 40 conversations, a new message can wait more than one scan. The first scan of a conversation reads the last 14 days (`slack.firstScanDays`). The service reads history in time windows and cuts a window with more than 2000 messages in half. It saves a cursor after it stores and checks each message and after each window. A conversation that Slack lists but the token cannot read (`channel_not_found`, `not_in_channel`, `access_denied`) gets a cursor at the scan time and no error. A failed download stops that conversation without a cursor change, so the next scan reads the message again. A Slack rate limit delays the next scan and shows in `a2anotes_connection_status`.
+The connector receives explicit messages from verified native app events.
+It stores each event before message intake.
+It verifies direct message membership with `conversations.info`.
+Self-conversation requests require the signed-in account as sender.
+App recovery reads the 50 latest records of up to 20 direct conversations with `conversations.history`.
+These are the self-conversation, conversations of sent notes, and conversations with saved cursors.
+The protocol store removes duplicate delivery by the original Slack message reference.
+This version does not recover a complete workspace history.
+The connector also listens to Slack sockets that opened before A2A Notes started. It reads each such message back from Slack before intake.
+If the A2A Notes Slack window does not run, use **Restart Slack for A2A Notes** on the review page or `a2a-notes desktop restart-slack` (macOS). It never quits your own Slack.
 
 ## Checks
 
@@ -123,7 +305,10 @@ A rejection with `review_context` keeps that text as `rejected.comment`, so the 
 
 ## People
 
-`a2anotes_get_person` gives the name, the title, and the address of the profile picture of a workspace member. A client downloads the picture itself. The Slack picture addresses need no token.
+People search reads up to 2,000 members with `users.list` and keeps the list for 10 minutes.
+It does not search email.
+An explicit member address uses `conversations.open`. Slack can then list that direct conversation in the sidebar.
+The adapter verifies the active recipient from the app's direct message view.
 
 ## Clients
 
@@ -131,10 +316,43 @@ Any MCP client can use this service: a command-line agent through `a2a-notes bri
 
 ## Tests
 
-`pnpm test` runs the tests against the fake Slack Web API. No test needs a live Slack account.
+`pnpm test` runs without a live Slack account.
+App tests use a local app connection fixture and rendered component fixtures.
+Protocol regression tests use `FakeSlackTransport` against a loopback simulator.
+That adapter rejects remote API endpoints and never runs in the normal service.
 
 ## Open items
 
-- The package has no registered Slack app of its own. `a2a-notes init` takes the client ID and team of the Slack app that you use.
-- The fixed body rules flag detail names from the agent file, code names, internal task numbers, local paths, secrets, sender notes, and an ask that differs from the `instruction` input.
-- The first release supports one Slack workspace. It does not send between workspaces.
+- Verify sends and reactions against the installed Slack app before release.
+- Add recovery beyond messages available in the app.
+- Support workspace directory search through app controls.
+
+## Acknowledge receipt
+
+`a2anotes_ack` takes the incoming note's `id` and `expected_hash`.
+It records receipt separately from acceptance and action approval.
+A person can acknowledge a held note. Agents can acknowledge only approved content released to them.
+`a2anotes_mark_seen` remains a local viewing flag and posts nothing.
+
+Verified native human replies and direct messages queue acknowledgement in the same write that stores the note.
+Failed or quarantined input receives no automatic acknowledgement.
+The adapter adds ✅ with the app's `reactions.add` call for the saved message.
+It reads that message with `conversations.history` first. An existing reaction from the bound account counts as confirmation.
+Set `slack.acknowledgementEmoji` to a Slack emoji name to change the reaction. The default is `white_check_mark`.
+
+The note exposes `acknowledgement` with its status and error.
+An uncertain response retries the same reaction. An existing reaction counts as confirmation.
+Rate limits keep the request pending. Eight failed attempts stop automatic retry.
+Permanent errors stop retry immediately. Call `a2anotes_ack` again after correcting a permanent error.
+
+The reaction means received by the endpoint. It does not prove agent notification or completed work.
+It never approves a draft or action. Manual Slack reactions are not imported as instructions or approvals.
+Transports can implement the optional `acknowledge` operation without Slack parsing in the core.
+
+`a2anotes_report_delivery` lets a person or connector reviewer report agent notification status for an accepted message.
+Taskboard reports when no agent is selected or notification is pending.
+The Slack adapter posts fixed text without the original body or internal task details.
+It posts a further notice if a reported failure resolves.
+These notices use durable retries and never enter agent intake.
+After an uncertain send or restart, the adapter looks for the saved operation ID before posting again.
+Agent delivery remains separate from endpoint acknowledgement and action approval.

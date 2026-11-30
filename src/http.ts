@@ -1,7 +1,9 @@
 // The local HTTP server: the Streamable HTTP MCP endpoint (/mcp), the review page (/), the page's JSON API (/api),
 // and the Slack sign-in redirect (/slack/callback). It listens on loopback only and accepts only loopback Host headers.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createHash, randomUUID } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { InitializeRequestSchema, isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { createMcpServer, VERSION } from './mcp.ts';
 import { reviewPage } from './page.ts';
 import { ServiceError } from './store.ts';
@@ -9,7 +11,9 @@ import type { NotesService, Session } from './service.ts';
 import type { Clients } from './clients.ts';
 import type { SlackTransport } from './slack.ts';
 
-export interface HttpOptions { service: NotesService; clients: Clients; port: number; host?: string; slack?: SlackTransport; local?: (secret: string) => boolean; onStop?: () => void }
+export interface HttpOptions { service: NotesService; clients: Clients; port: number; host?: string; slack?: SlackTransport; local?: (secret: string) => boolean; onStop?: () => void;
+  // Restarts Slack Desktop with its debugging port. Person sessions only.
+  restartSlack?: () => Promise<void> }
 const MAX_BODY = 16 * 1024 * 1024;
 
 function readBody(req: IncomingMessage): Promise<unknown> {
@@ -31,6 +35,14 @@ export function startHttp(options: HttpOptions): Promise<Server & { url: string 
   let base = `http://${host}:${port}`;
   const loopback = (value: string | undefined) => !!value && /^(?:127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(value);
   const pageLink = () => `${base}/login?code=${clients.loginCode()}`;
+  const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: ReturnType<typeof createMcpServer>; authorization: string; lastUsed: number }>();
+  const authHash = (authorization: string) => createHash('sha256').update(authorization).digest('hex');
+  const expireSessions = setInterval(() => {
+    for (const [id, entry] of sessions) if (Date.now() - entry.lastUsed > 600_000) {
+      sessions.delete(id); void entry.server.close();
+    }
+  }, 60_000);
+  expireSessions.unref();
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url || '/', base);
@@ -42,9 +54,37 @@ export function startHttp(options: HttpOptions): Promise<Server & { url: string 
     if (url.pathname === '/mcp') {
       const session = clients.session(req.headers.authorization);
       if (!session) return send(res, 401, { jsonrpc: '2.0', error: { code: -32001, message: 'A valid A2A Notes client token is required.' }, id: null }, { 'www-authenticate': 'Bearer' });
-      if (req.method !== 'POST') return send(res, 405, { jsonrpc: '2.0', error: { code: -32000, message: 'This server is stateless. Use POST.' }, id: null }, { allow: 'POST' });
+      const sessionId = req.headers['mcp-session-id'];
+      if (sessionId) {
+        const entry = typeof sessionId === 'string' ? sessions.get(sessionId) : undefined;
+        if (!entry || entry.authorization !== authHash(req.headers.authorization!))
+          return send(res, 404, { jsonrpc: '2.0', error: { code: -32000, message: 'Reconnect this MCP client. Its session is unknown or expired.' }, id: null });
+        entry.lastUsed = Date.now();
+        await entry.transport.handleRequest(req, res, req.method === 'POST' ? await readBody(req) : undefined);
+        return;
+      }
+      if (req.method !== 'POST') return send(res, 405, { jsonrpc: '2.0', error: { code: -32000, message: 'Initialize with POST first.' }, id: null }, { allow: 'POST' });
       const body = await readBody(req);
-      const server = createMcpServer(service, session, { pageLink, ...(options.slack ? { slackSignIn: (returnTo?: string) => options.slack!.beginSignIn(returnTo) } : {}) });
+      const authorization = req.headers.authorization!;
+      const server = createMcpServer(service, session, { pageLink, authorized: () => {
+        const current = clients.session(authorization);
+        return !!current && current.name === session.name && current.role === session.role && current.humanApproval === session.humanApproval;
+      }, ...(options.slack ? { slackConnect: () => options.slack!.connect(), slackDisconnect: () => options.slack!.disconnect() } : {}),
+        ...(options.restartSlack ? { restartSlack: options.restartSlack } : {}) });
+      // Interactive clients need a persistent connection for the form response.
+      // Existing clients retain the stateless endpoint and its JSON responses.
+      const initialization = isInitializeRequest(body) ? InitializeRequestSchema.safeParse(body) : undefined;
+      if (initialization?.success && initialization.data.params.capabilities.elicitation?.form && (session.humanApproval || session.role === 'person')) {
+        if (sessions.size >= 128) { await server.close(); return send(res, 503, { error: { code: 'too_many_sessions', reason: 'Close an unused MCP client and reconnect.' } }); }
+        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID,
+          onsessioninitialized: id => { sessions.set(id, { transport, server, authorization: authHash(authorization), lastUsed: Date.now() }); },
+          onsessionclosed: id => { sessions.delete(id); void server.close(); },
+        });
+        await server.connect(transport);
+        await transport.handleRequest(req, res, body);
+        if (!transport.sessionId) await server.close();
+        return;
+      }
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.on('close', () => { void transport.close(); void server.close(); });
       await server.connect(transport);
@@ -67,16 +107,6 @@ export function startHttp(options: HttpOptions): Promise<Server & { url: string 
       const value = clients.redeem(url.searchParams.get('code') || '');
       if (!value) return res.writeHead(403, { 'content-type': 'text/plain' }).end('This sign-in link expired or was used. Run a2a-notes open to get a new link.');
       return res.writeHead(303, { location: '/', 'set-cookie': `a2an_page=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200`, 'cache-control': 'no-store' }).end();
-    }
-    if (url.pathname === '/slack/callback') {
-      if (!options.slack) return send(res, 404, { error: { code: 'not_found', reason: 'Slack is not configured.' } });
-      let returnTo: string | undefined;
-      try { returnTo = await options.slack.finishSignIn(url.searchParams.get('state') || '', url.searchParams.get('code') || ''); }
-      catch (error) { return res.writeHead(400, { 'content-type': 'text/plain' }).end(`Slack sign-in failed: ${(error as Error).message}`); }
-      void service.scanNow().catch(() => {});
-      // back to the client page that started the sign-in (beginSignIn checked that it is on this computer), or to the
-      // review page; Slack returns to the redirect host (localhost), and the page cookie belongs to the sign-in host
-      return res.writeHead(303, { location: returnTo || `${base}/` }).end();
     }
     const page = clients.page(cookie(req, 'a2an_page'));
     if (url.pathname === '/') {
@@ -104,15 +134,23 @@ export function startHttp(options: HttpOptions): Promise<Server & { url: string 
     }
     if (req.method === 'POST' && parts[1] === 'messages' && parts[3] === 'decide') return reply(service.approve(session, { id: parts[2], expected_hash: body.hash, decision: body.decision }));
     if (req.method === 'POST' && parts[1] === 'messages' && parts[3] === 'send') return reply(await service.send(session, { id: parts[2], expected_hash: body.hash, request_id: `page-${parts[2]}-${String(body.hash).slice(0, 16)}-${Date.now()}` }));
+    if (req.method === 'POST' && parts[1] === 'messages' && parts[3] === 'retry-send') return reply(await service.retrySend(session, { id: parts[2], expected_hash: body.hash,
+      request_id: typeof body.request_id === 'string' ? body.request_id : `page-retry-${parts[2]}-${String(body.hash).slice(0, 16)}` }));
+    if (req.method === 'POST' && parts[1] === 'messages' && parts[3] === 'delivery') return reply(await service.reportAgentDelivery(session, { id: parts[2], expected_hash: body.hash, status: body.status }));
+    if (req.method === 'POST' && parts[1] === 'messages' && parts[3] === 'ack') return reply(await service.acknowledge(session, { id: parts[2], expected_hash: body.hash }));
     if (req.method === 'POST' && parts[1] === 'messages' && parts[3] === 'seen') return reply(service.markSeen(session, parts[2]));
     if (req.method === 'POST' && url.pathname === '/api/trusted') return reply(service.setTrusted(session, body));
     if (req.method === 'POST' && url.pathname === '/api/policy') return reply(service.setPolicy(session, body));
     if (req.method === 'POST' && url.pathname === '/api/sync') { await service.scanNow().catch(() => {}); return reply(service.connectionStatus()); }
     if (req.method === 'POST' && url.pathname === '/api/slack/connect') {
       if (!options.slack) throw new ServiceError('not_configured', 'Slack is not configured.', 'Add slack settings to config.json.');
-      return reply({ url: options.slack.beginSignIn() });
+      await options.slack.connect(); return reply({identity: service.identity()});
     }
     if (req.method === 'POST' && url.pathname === '/api/slack/disconnect') { options.slack?.disconnect(); return reply({ ok: true }); }
+    if (req.method === 'POST' && url.pathname === '/api/desktop/restart-slack') {
+      if (session.role !== 'person' || !options.restartSlack) throw new ServiceError('forbidden', 'Only the person can restart Slack Desktop.');
+      await options.restartSlack(); return reply({ ok: true });
+    }
     throw new ServiceError('not_found', 'Not found.');
   };
 
@@ -123,6 +161,11 @@ export function startHttp(options: HttpOptions): Promise<Server & { url: string 
       send(res, e.code === 'not_found' ? 404 : e.code === 'forbidden' ? 403 : 400, { error: { code: e.code, reason: e.message, next: e.next } });
     });
   }) as Server & { url: string };
+  server.once('close', () => {
+    clearInterval(expireSessions);
+    for (const entry of sessions.values()) void entry.server.close();
+    sessions.clear();
+  });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => {
